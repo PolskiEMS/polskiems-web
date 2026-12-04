@@ -27,6 +27,29 @@ function getResendClient() {
   return new Resend(apiKey);
 }
 
+type MailPayload = Parameters<Resend["emails"]["send"]>[0];
+
+async function sendEmail(payload: Pick<MailPayload, "to" | "subject" | "attachments"> & { html: string }) {
+  const from = process.env.RESEND_FROM_EMAIL?.trim();
+  if (!from) {
+    throw new Error("Brak RESEND_FROM_EMAIL: ustaw adres w domenie zweryfikowanej w Resend.");
+  }
+
+  const address = from.match(/<([^<>]+)>\s*$/)?.[1]?.trim() ?? from;
+  if (/@(?:[^@]+\.)?resend\.dev$/i.test(address)) {
+    throw new Error("RESEND_FROM_EMAIL nie może używać testowej domeny resend.dev.");
+  }
+
+  const { data, error } = await getResendClient().emails.send({ ...payload, from });
+  if (error) {
+    throw new Error(`Resend odrzucił wiadomość (${error.name}): ${error.message}`);
+  }
+  if (!data?.id) {
+    throw new Error("Resend nie zwrócił identyfikatora przyjętej wiadomości.");
+  }
+  return data;
+}
+
 function escapeHtml(value: string) {
   return value
     .replace(/&/g, "&amp;")
@@ -37,11 +60,9 @@ function escapeHtml(value: string) {
 }
 
 export async function sendInquiryEmail(data: SendInquiryEmailData) {
-  const resend = getResendClient();
   const clientLabel = data.customerCompany || data.customerName;
 
-  return await resend.emails.send({
-    from: "PolskiEMS <onboarding@resend.dev>",
+  return sendEmail({
     to: data.companyEmail,
     subject: `Nowe zapytanie ofertowe z PolskiEMS - ${clientLabel}`,
     attachments: data.attachmentContent && data.attachmentName ? [
@@ -88,10 +109,7 @@ type SendMonthlyReportEmailData = {
 };
 
 export async function sendMonthlyReportEmail(data: SendMonthlyReportEmailData) {
-  const resend = getResendClient();
-
-  return await resend.emails.send({
-    from: "PolskiEMS <onboarding@resend.dev>",
+  return sendEmail({
     to: data.companyEmail,
     subject: `Miesięczny raport PDF – ${data.companyName}`,
     html: `

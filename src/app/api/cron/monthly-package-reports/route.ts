@@ -213,6 +213,7 @@ export async function POST(req: NextRequest) {
     );
 
   let sent = 0;
+  let failed = 0;
 
   for (const company of paidCompanies) {
     if (!company.email) continue;
@@ -259,15 +260,22 @@ export async function POST(req: NextRequest) {
       inquiriesCount,
     });
 
-    await sendMonthlyReportEmail({
-      companyEmail: company.email,
-      companyName: company.nazwa,
-      periodLabel: period.label,
-      pdfBase64: pdfBuffer.toString("base64"),
-    });
-
-    sent += 1;
+    try {
+      await sendMonthlyReportEmail({
+        companyEmail: company.email,
+        companyName: company.nazwa,
+        periodLabel: period.label,
+        pdfBase64: pdfBuffer.toString("base64"),
+      });
+      sent += 1;
+    } catch (error) {
+      failed += 1;
+      console.error("Nie udało się wysłać raportu miesięcznego dla firmy", company.id, error);
+    }
   }
 
-  return NextResponse.json({ ok: true, sent, total: paidCompanies.length, period: period.label });
+  return NextResponse.json(
+    { ok: failed === 0, sent, failed, total: paidCompanies.length, period: period.label },
+    { status: failed > 0 && sent === 0 ? 502 : 200 }
+  );
 }
