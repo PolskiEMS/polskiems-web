@@ -3,126 +3,48 @@ import Stripe from "stripe";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { getStripeClient } from "@/lib/stripe";
-import { packageOrders, producenci } from "@/db/schema";
-import { getPackageConfig, isPaidPackage } from "@/lib/packagePlans";
+import { packageOrders } from "@/db/schema";
 
 export const runtime = "nodejs";
 
-function toSqlDateTime(date: Date) {
-  return date.toISOString().slice(0, 19).replace("T", " ");
-}
-
-function addMonths(baseDate: Date, months: number) {
-  const d = new Date(baseDate);
-  d.setMonth(d.getMonth() + months);
-  return d;
-}
-
 export async function POST(req: NextRequest) {
   const stripe = getStripeClient();
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
-
-  if (!stripe || !webhookSecret) {
-    return NextResponse.json({ ok: false }, { status: 200 });
-  }
-
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!stripe || !secret) return NextResponse.json({ ok: false }, { status: 503 });
   const signature = req.headers.get("stripe-signature");
-  if (!signature) {
-    return NextResponse.json({ ok: false }, { status: 400 });
-  }
-
-  const payload = await req.text();
+  if (!signature) return NextResponse.json({ ok: false }, { status: 400 });
   let event: Stripe.Event;
-
   try {
-    event = stripe.webhooks.constructEvent(payload, signature, webhookSecret);
-  } catch (error) {
-    console.error("Stripe webhook signature verification failed", error);
+    event = stripe.webhooks.constructEvent(await req.text(), signature, secret);
+  } catch {
     return NextResponse.json({ ok: false }, { status: 400 });
   }
-
-  if (event.type !== "checkout.session.completed") {
-    return NextResponse.json({ ok: true }, { status: 200 });
+  if (event.type !== "checkout.session.completed" && event.type !== "checkout.session.async_payment_succeeded") {
+    return NextResponse.json({ ok: true });
   }
-
   const session = event.data.object as Stripe.Checkout.Session;
-  const orderId = Number(session.metadata?.orderId || 0);
-  const packageType = session.metadata?.packageType;
-  const billingCycleMonths = Number(session.metadata?.billingCycleMonths || 1);
-
-  if (!orderId || !packageType || !isPaidPackage(packageType)) {
-    console.error("Stripe webhook missing critical metadata", session.id);
-    return NextResponse.json({ ok: true }, { status: 200 });
+  if (session.payment_status !== "paid") return NextResponse.json({ ok: true });
+  const orderId = Number(session.metadata?.orderId);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) return NextResponse.json({ ok: false }, { status: 400 });
+  try {
+    const db = getDb();
+    const [order] = await db.select().from(packageOrders).where(eq(packageOrders.id, orderId));
+    if (!order || order.provider !== "stripe" || order.stripeSessionId !== session.id ||
+        session.mode !== "payment" || session.currency?.toUpperCase() !== order.currency.toUpperCase() ||
+        session.amount_total !== order.amountGross * 100 ||
+        session.metadata?.packageType !== order.packageType ||
+        session.metadata?.billingCycleMonths !== String(order.billingCycleMonths)) {
+      console.error("Stripe payment reconciliation failed", orderId);
+      return NextResponse.json({ ok: false }, { status: 409 });
+    }
+    // Payment confirmation never grants ownership or publishes a company.
+    // Atomic conditional update makes duplicate deliveries harmless.
+    await db.update(packageOrders).set({
+      paymentStatus: "paid_pending_activation",
+      paidAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+    }).where(and(eq(packageOrders.id, orderId), eq(packageOrders.paymentStatus, "pending_payment")));
+    return NextResponse.json({ ok: true });
+  } catch {
+    return NextResponse.json({ ok: false }, { status: 503 });
   }
-
-  const db = getDb();
-  const orderRows = await db
-    .select({ id: packageOrders.id, companyId: packageOrders.companyId, paymentStatus: packageOrders.paymentStatus })
-    .from(packageOrders)
-    .where(eq(packageOrders.id, orderId));
-  const order = orderRows[0];
-
-  if (!order) {
-    console.error("Stripe webhook order not found", orderId);
-    return NextResponse.json({ ok: true }, { status: 200 });
-  }
-
-  const now = new Date();
-  const nowSql = toSqlDateTime(now);
-
-  if (!order.companyId) {
-    // TODO: finalize company creation flow when order has no company assigned before payment.
-    await db
-      .update(packageOrders)
-      .set({
-        paymentStatus: "paid_pending_activation",
-        paidAt: nowSql,
-        stripeSessionId: session.id,
-      })
-      .where(and(eq(packageOrders.id, orderId), eq(packageOrders.paymentStatus, "pending_payment")));
-
-    console.error("Stripe webhook paid order without companyId", orderId);
-    return NextResponse.json({ ok: true }, { status: 200 });
-  }
-
-  const companyRows = await db
-    .select({ id: producenci.id, packageValidUntil: producenci.packageValidUntil })
-    .from(producenci)
-    .where(eq(producenci.id, order.companyId));
-  const company = companyRows[0];
-
-  if (!company) {
-    console.error("Stripe webhook company not found", order.companyId);
-    return NextResponse.json({ ok: true }, { status: 200 });
-  }
-
-  const baseDate = company.packageValidUntil ? new Date(company.packageValidUntil.replace(" ", "T") + "Z") : now;
-  const validUntil = addMonths(baseDate > now ? baseDate : now, billingCycleMonths);
-  const validUntilSql = toSqlDateTime(validUntil);
-
-  await db
-    .update(packageOrders)
-    .set({
-      paymentStatus: "paid",
-      paidAt: nowSql,
-      activatedAt: nowSql,
-      accessValidUntil: validUntilSql,
-      stripeSessionId: session.id,
-    })
-    .where(eq(packageOrders.id, orderId));
-
-  const packageConfig = getPackageConfig(packageType);
-
-  await db
-    .update(producenci)
-    .set({
-      packageType: packageConfig.packageType,
-      featured: packageConfig.featured,
-      packageValidUntil: validUntilSql,
-      monthlyInquiryCount: 0,
-      monthlyInquiryLimit: packageConfig.monthlyInquiryLimit,
-    })
-    .where(eq(producenci.id, order.companyId));
-
-  return NextResponse.json({ ok: true }, { status: 200 });
 }
