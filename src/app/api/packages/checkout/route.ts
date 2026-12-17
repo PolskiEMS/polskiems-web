@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import { packageOrders, producenci } from "@/db/schema";
-import { eq, or } from "drizzle-orm";
+import { eq, or, sql } from "drizzle-orm";
+import { SITE_URL } from "@/lib/site";
 import { getStripeClient } from "@/lib/stripe";
 import { getPackagePrice, isPaidPackage, type BillingCycleMonths } from "@/lib/packagePlans";
 
@@ -31,7 +32,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const body = await req.json();
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return NextResponse.json({ ok: false, error: "Nieprawidłowe dane." }, { status: 400 });
 
   const companyName = String(body?.companyName ?? "").trim();
   const companyEmail = String(body?.companyEmail ?? "").trim();
@@ -50,7 +52,7 @@ export async function POST(req: NextRequest) {
   const buyerCity = String(body?.buyerCity ?? "").trim();
   const buyerCountry = String(body?.buyerCountry ?? "Polska").trim();
 
-  if (!companyName || !companyEmail || !isPaidPackage(packageType) || !billingCycleMonths) {
+  if (!companyName || companyName.length > 255 || companyEmail.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(companyEmail) || !isPaidPackage(packageType) || !billingCycleMonths) {
     return NextResponse.json(
       {
         ok: false,
@@ -96,7 +98,7 @@ export async function POST(req: NextRequest) {
   const existingCompanyRows = await db
     .select({ id: producenci.id })
     .from(producenci)
-    .where(or(eq(producenci.nazwa, companyName), eq(producenci.email, companyEmail)));
+    .where(or(sql`lower(trim(${producenci.nazwa})) = lower(${companyName})`, sql`lower(trim(${producenci.email})) = lower(${companyEmail})`));
 
   if (existingCompanyRows.length > 0) {
     return NextResponse.json(
@@ -135,17 +137,19 @@ export async function POST(req: NextRequest) {
   }).returning({ id: packageOrders.id });
 
   const orderId = createdOrder.id;
-  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
+  const siteUrl = SITE_URL;
 
+  try {
   const session = await stripe.checkout.sessions.create({
     mode: "payment",
     success_url: `${siteUrl}/platnosc/sukces?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${siteUrl}/platnosc/anulowano`,
-    customer_email: companyEmail,
+    customer_email: buyerEmail || companyEmail,
+    billing_address_collection: "required",
+    tax_id_collection: { enabled: true },
+    invoice_creation: { enabled: true },
     metadata: {
       orderId: String(orderId),
-      companyName,
-      companyEmail,
       packageType,
       billingCycleMonths: String(billingCycleMonths),
       provider,
@@ -162,7 +166,7 @@ export async function POST(req: NextRequest) {
         },
       },
     ],
-  });
+  }, { idempotencyKey: `polskiems-order-${orderId}` });
 
   await db
     .update(packageOrders)
@@ -175,4 +179,8 @@ export async function POST(req: NextRequest) {
     checkoutUrl: session.url,
     orderId,
   });
+  } catch {
+    console.error("Checkout creation or persistence failed", orderId);
+    return NextResponse.json({ ok: false, error: "Nie udało się rozpocząć płatności. Spróbuj ponownie." }, { status: 503 });
+  }
 }
