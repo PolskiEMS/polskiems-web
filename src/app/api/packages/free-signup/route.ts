@@ -9,7 +9,7 @@ import {
   producerIndustries,
   producerServices,
 } from "@/db/schema";
-import { eq, or } from "drizzle-orm";
+import { or, sql } from "drizzle-orm";
 import {
   getPackageConfig,
   getPackagePrice,
@@ -45,7 +45,8 @@ function joinAddress(street: string, postalCode: string, city: string) {
 }
 
 export async function POST(req: NextRequest) {
-  const body = await req.json();
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return NextResponse.json({ ok: false, error: "Nieprawidłowe dane." }, { status: 400 });
 
   const companyName = String(body?.companyName ?? "").trim();
   const companyEmail = String(body?.companyEmail ?? "").trim();
@@ -78,7 +79,7 @@ export async function POST(req: NextRequest) {
   const buyerCity = String(body?.buyerCity ?? "").trim();
   const buyerCountry = String(body?.buyerCountry ?? "Polska").trim() || "Polska";
 
-  if (!companyName || !companyEmail || !isPackageType(packageTypeRaw)) {
+  if (!companyName || companyName.length > 255 || companyEmail.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(companyEmail) || !isPackageType(packageTypeRaw)) {
     return NextResponse.json(
       { ok: false, code: "VALIDATION_ERROR", error: "Uzupełnij nazwę, e-mail firmy i poprawny pakiet." },
       { status: 400 }
@@ -125,7 +126,7 @@ export async function POST(req: NextRequest) {
   const existingCompanyRows = await db
     .select({ id: producenci.id })
     .from(producenci)
-    .where(or(eq(producenci.nazwa, companyName), eq(producenci.email, companyEmail)));
+    .where(or(sql`lower(trim(${producenci.nazwa})) = lower(${companyName})`, sql`lower(trim(${producenci.email})) = lower(${companyEmail})`));
 
   if (existingCompanyRows.length > 0) {
     return NextResponse.json(
@@ -138,7 +139,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const packageConfig = getPackageConfig(packageTypeRaw);
+  const packageConfig = getPackageConfig("free");
   const companyAddress = joinAddress(companyStreet, companyPostalCode, companyCity);
 
   const result = await db.transaction(async (tx) => {
@@ -240,7 +241,7 @@ export async function POST(req: NextRequest) {
         companyId,
         orderId: createdOrder.id,
         status: "pending_review" as const,
-        packageType: packageConfig.packageType,
+        packageType: packageTypeRaw,
       };
     }
 
